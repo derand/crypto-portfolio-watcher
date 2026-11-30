@@ -15,6 +15,14 @@ The total at each point is `digest.total_of` - the valuation the digest and
 is today's: enabled addresses, whitelisted assets. An asset added to the
 whitelist mid-period appears as a step on the day it was first fetched, since
 no quantity was recorded before that and none can be invented.
+
+A holding that has no price at the last point is left out of every point, as
+the digest leaves it out of today's total. Otherwise the chart drops each
+point that has something unpriced. That rule is meant for a provider that went
+quiet for an hour. Applied to a token nobody quotes any more, it erased the
+whole week after one dead dust token's order book emptied. The cost is that
+such a holding also disappears from the part of the chart where it still had
+a price; `left_out` names it so the caption can say so.
 """
 
 import json
@@ -109,7 +117,7 @@ class History:
         self._balance_meta: dict[tuple, dict] = {}
         for r in conn.execute("""
                 SELECT b.address_id, b.asset_id, s.asset_key, s.decimals,
-                       b.amount_raw, b.ts
+                       s.symbol, b.amount_raw, b.ts
                 FROM balance_snapshots b
                 JOIN addresses a ON a.id = b.address_id
                 JOIN assets s ON s.id = b.asset_id
@@ -119,14 +127,15 @@ class History:
             if key not in self._balances:
                 self._balances[key] = _Steps()
                 self._balance_meta[key] = {"asset_key": r["asset_key"],
-                                           "decimals": r["decimals"]}
+                                           "decimals": r["decimals"],
+                                           "symbol": r["symbol"]}
             self._balances[key].add(_ts(r["ts"]), int(r["amount_raw"]))
 
         self._positions: dict[tuple, _Steps] = {}
         self._position_meta: dict[tuple, dict] = {}
         for r in conn.execute("""
                 SELECT p.address_id, p.protocol, p.position_key, p.amount_raw,
-                       p.extra, p.ts, s.asset_key, s.decimals
+                       p.extra, p.ts, s.asset_key, s.decimals, s.symbol
                 FROM position_snapshots p
                 JOIN addresses a ON a.id = p.address_id
                 LEFT JOIN assets s ON s.id = p.asset_id
@@ -136,7 +145,9 @@ class History:
             if key not in self._positions:
                 self._positions[key] = _Steps()
                 self._position_meta[key] = {"asset_key": r["asset_key"],
-                                            "decimals": r["decimals"]}
+                                            "decimals": r["decimals"],
+                                            "symbol": (r["symbol"]
+                                                       or r["position_key"].split(":")[-1])}
             self._positions[key].add(_ts(r["ts"]),
                                      (int(r["amount_raw"]), json.loads(r["extra"] or "{}")))
         self._net_collateral()
@@ -153,6 +164,24 @@ class History:
         firsts += [s.ts[0] for s in self._positions.values()]
         self.first = max(min(firsts), since) if firsts else None
         self.last = max(stamps) if stamps else None
+        self._left_out: dict[tuple, str] = {}
+        self._left_out = self._unpriced_at(self.last) if self.last else {}
+
+    @property
+    def left_out(self) -> list[str]:
+        """Symbols of the holdings left out of the series: unpriced at its end."""
+        return sorted(set(self._left_out.values()))
+
+    def _unpriced_at(self, t: datetime) -> dict[tuple, str]:
+        """The holdings `total_of` cannot price at t, by key, with their symbol."""
+        prices = _PricesAt(self._prices, t, self._max_age)
+        balances, positions = self._rows(t, prices)
+        total_of(balances, positions, prices)
+        # The same rows total_of counts as unpriced: perps add only their PnL
+        # and the account row is never added, so neither can be unpriced.
+        return {r["key"]: r["symbol"] for r in balances + positions
+                if r["usd"] is None and not r.get("position_key", "").startswith("perp:")
+                and r.get("position_key") != "account"}
 
     def _net_collateral(self) -> None:
         """Take the perps' PnL out of collateral rows recorded before it was.
@@ -185,14 +214,21 @@ class History:
 
     def total_at(self, t: datetime) -> tuple[float, int]:
         prices = _PricesAt(self._prices, t, self._max_age)
+        return total_of(*self._rows(t, prices), prices)
+
+    def _rows(self, t: datetime, prices: _PricesAt) -> tuple[list[dict], list[dict]]:
+        """Balance and position rows as of t, in the shape `total_of` reads."""
         balances = []
         for key, steps in self._balances.items():
             found = steps.at(t)
-            if found is None or found[1] == 0:
+            if found is None or found[1] == 0 or key in self._left_out:
                 continue
-            balances.append({**self._balance_meta[key], "amount_raw": found[1]})
+            balances.append({**self._balance_meta[key], "amount_raw": found[1],
+                             "key": key})
         positions = []
         for key, steps in self._positions.items():
+            if key in self._left_out:
+                continue
             found = steps.at(t)
             # A terminal zero is how a closed position ends; before its first
             # row it was not held yet.
@@ -202,11 +238,11 @@ class History:
             amount, extra = found[1]
             row = {**self._position_meta[key], "protocol": protocol,
                    "position_key": position_key, "amount_raw": amount,
-                   "usd": None, "extra": extra}
+                   "usd": None, "extra": extra, "key": key}
             if position_key.startswith("perp:"):
                 row["extra"] = self._perp_extra(row, prices)
             positions.append(row)
-        return total_of(balances, positions, prices)
+        return balances, positions
 
     @staticmethod
     def _perp_extra(row: dict, prices: _PricesAt) -> dict:

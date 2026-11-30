@@ -385,6 +385,8 @@ def cmd_chart(args) -> int:
     png = chart.render(h.series(since=since), theme=args.theme or cfg.chart.theme)
     Path(args.out).write_bytes(png)
     print(f"{args.out}: {len(png):,} bytes")
+    if h.left_out:
+        print(f"no price now, not counted: {', '.join(h.left_out)}")
     return 0
 
 

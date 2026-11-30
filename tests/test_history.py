@@ -110,6 +110,10 @@ def test_a_price_nobody_refreshed_leaves_the_holding_unpriced_not_stale(db):
     db.balance(at(0), 100_000_000)
     db.price(at(0), 50_000.0)
     db.balance(at(10), 100_000_000)
+    # Priced again at the end, so the holding is in the series and only the
+    # stretch without a quote is unpriced.
+    db.balance(at(20), 100_000_000)
+    db.price(at(20), 50_000.0)
     assert db.history().total_at(at(10)) == (0.0, 1)
 
 
@@ -257,3 +261,38 @@ def test_nothing_is_drawn_from_before_position_history_began(db):
     db.price(at(0), 50_000.0)
     points = db.history(since=at(24)).series()
     assert points[0].ts == at(24)
+
+
+def test_a_holding_nobody_quotes_any_more_does_not_erase_the_chart(db):
+    """A dust token whose order book emptied has no price from then on. Each
+    point carrying it as unpriced is dropped from the chart, so a cent of dead
+    token ended the line a week before the last scan. It is left out of every
+    point instead, as the digest leaves it out of today's total, and named."""
+    dead = db.asset("hyperliquid:DUST", "hyperliquid", "DUST", 8)
+    db.position(at(0), "spot:DUST", 10 ** 8, asset=dead)
+    db.price(at(0), 0.01, asset=dead)
+    for h in range(8):
+        db.balance(at(h), 100_000_000)
+        db.price(at(h), 50_000.0)
+    h = db.history()
+    points = h.series()
+    assert [p.unpriced for p in points] == [0] * len(points)
+    assert points[-1].usd == pytest.approx(50_000.0)
+    assert h.left_out == ["DUST"]
+
+
+def test_a_holding_priced_at_the_end_still_breaks_the_line_where_it_was_not(db):
+    """Only what is unpriced now is left out. A provider that went quiet for a
+    few hours and came back is a gap, and drawing through it would read the
+    missing holding as money lost."""
+    eth = db.asset("ethereum:native", "ethereum", "ETH", 18)
+    db.position(at(0), "validator:1", 32 * 10 ** 18, asset=eth, protocol="beacon")
+    for h in range(10):
+        db.balance(at(h), 100_000_000)
+        db.price(at(h), 50_000.0)
+    db.price(at(0), 2_500.0, asset=eth)
+    db.price(at(9), 2_500.0, asset=eth)
+    h = db.history()
+    assert h.left_out == []
+    assert h.total_at(at(5)) == (pytest.approx(50_000.0), 1)
+    assert h.total_at(at(9)) == (pytest.approx(130_000.0), 0)

@@ -643,6 +643,8 @@ class CommandBot:
         low = min(priced, key=lambda p: p.usd)
         lines = [f"high ${high.usd:,.0f}  ·  {_when(high.ts)}",
                  f"low  ${low.usd:,.0f}  ·  {_when(low.ts)}"]
+        if h.left_out:
+            lines.append(f"no price now, not counted: {', '.join(h.left_out)}")
         block = Block(lines=lines, mono=False)
         return Message(title=f"Portfolio value · {label}", body=flatten([block]),
                        blocks=[block], severity=Severity.LOW, kind=EventKind.SERVICE,
