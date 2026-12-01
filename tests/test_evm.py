@@ -634,8 +634,17 @@ async def test_a_provider_error_never_carries_the_api_key():
     assert "429" in str(caught.value), "the status is what the reader needs"
 
 
-def _internal_error_then(faults, monkeypatch):
-    """A provider whose first `faults` batches carry -32603 on every call."""
+INTERNAL_ERROR = {"code": -32603, "message": "Internal error"}
+# The shape seen in production on 2026-11-30, inside an HTTP 200 batch. Only the
+# message was logged; the code is Alchemy's documented one for this case.
+OVER_THROUGHPUT = {"code": 429, "message": (
+    "Your app has exceeded its compute units per second capacity. If you have "
+    "retries enabled, you can safely ignore this message. If not, check out "
+    "https://docs.alchemy.com/reference/throughput")}
+
+
+def _internal_error_then(faults, monkeypatch, error=INTERNAL_ERROR):
+    """A provider whose first `faults` batches carry `error` on every call."""
     monkeypatch.setattr("portfolio.chains.evm.asyncio.sleep", _no_sleep)
     sent = []
 
@@ -645,7 +654,7 @@ def _internal_error_then(faults, monkeypatch):
         if len(sent) <= faults:
             return httpx.Response(200, json=[
                 {"jsonrpc": "2.0", "id": c["id"],
-                 "error": {"code": -32603, "message": "Internal error"}}
+                 "error": error}
                 for c in batch])
         return httpx.Response(200, json=[
             {"jsonrpc": "2.0", "id": c["id"], "result": BALANCES[c["method"]]}
@@ -679,6 +688,31 @@ async def test_an_internal_error_twice_skips_the_scope_for_this_tick(monkeypatch
     with pytest.raises(Unavailable, match="Internal error"):
         await a.probe(target(), "ethereum", Cursor())
     assert len(sent) == 2, "one resend, not three"
+
+
+async def test_running_over_the_compute_unit_rate_is_asked_once_more(monkeypatch):
+    """Running over the free tier's compute units per second arrives inside an
+    HTTP 200 batch, not as a 429 status. Read as a final answer, it was logged
+    as an unexpected failure with a traceback, and the scope was skipped,
+    although the limit only holds for that second."""
+    a, sent = _internal_error_then(1, monkeypatch, error=OVER_THROUGHPUT)
+    probe = await a.probe(target(), "ethereum", Cursor())
+    assert len(sent) == 2
+    assert probe.marker
+
+
+@pytest.mark.parametrize("error", [OVER_THROUGHPUT, {"code": -32005, "message": (
+    "Your app has exceeded its compute units per second capacity.")}])
+async def test_a_rate_limit_twice_skips_the_scope_quietly(monkeypatch, error):
+    """Twice in a row, the scope becomes Unavailable: a warning without a
+    traceback, and the next tick asks again. It is recognised by the message
+    too, so a different code for the same answer is not Permanent."""
+    from portfolio.retry import Unavailable
+
+    a, sent = _internal_error_then(99, monkeypatch, error=error)
+    with pytest.raises(Unavailable, match="compute units per second"):
+        await a.probe(target(), "ethereum", Cursor())
+    assert len(sent) == 2
 
 
 async def test_a_final_rpc_error_is_not_asked_again(monkeypatch):

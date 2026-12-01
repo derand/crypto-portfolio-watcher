@@ -109,12 +109,19 @@ def _server_fault(error) -> bool:
     """A JSON-RPC error that is the provider failing, not the question.
 
     Alchemy answers `-32603 Internal error` inside an otherwise good batch
-    now and then; asking the same batch again usually gets the data. A revert
-    or a bad parameter is a final answer and must not be asked twice.
+    now and then; asking the same batch again usually gets the data. Running
+    over the compute units per second also arrives inside an HTTP 200 batch,
+    as an error on the call, not as a 429 status. It is a limit for this second,
+    so asking again after the pause is what the message itself advises. Until
+    2026-12-01 it counted as a final answer, and a busy second was logged as an
+    unexpected failure with a traceback. A revert or a bad parameter is a final
+    answer and must not be asked twice.
     """
     if not isinstance(error, dict):
         return False
-    return error.get("code") == -32603 or error.get("message") == "Internal error"
+    if error.get("code") in (-32603, 429) or error.get("message") == "Internal error":
+        return True
+    return "compute units per second" in str(error.get("message", ""))
 
 
 def _hex(value) -> int:
